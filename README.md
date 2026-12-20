@@ -42,15 +42,35 @@
 
 ```
 rm-armor-detect/
-├── detect.py            ← 主入口: 摄像头 / 图片 / 视频
-├── armor_detector.py     ← 核心: ONNX 推理 + 跟踪器 + 画框
-├── pnp_pose.py           ← PnP 姿态解算 (solvePnP) + 相机标定
+├── detect.py            ← [Python] 主入口: 摄像头 / 图片 / 视频
+├── armor_detector.py     ← [Python] 核心: ONNX 推理 + 跟踪器 + 画框
+├── pnp_pose.py           ← [Python] PnP 姿态解算 (solvePnP) + 相机标定
 ├── requirements.txt
+├── cpp/                  ← 同一套算法的 C++17 实现
+│   ├── CMakeLists.txt
+│   └── src/
+│       ├── main.cpp            ← CLI 入口 (摄像头 / 图片 / 视频)
+│       ├── armor_detector.*    ← 检测 + 跟踪 + PnP 整合
+│       ├── yolo_onnx.*         ← ONNX Runtime C++ 推理 (letterbox + NMS)
+│       ├── tracker.*           ← IoU 贪心跟踪 + 中值平滑
+│       └── pnp_pose.*          ← solvePnP 姿态解算
 ├── models/
 │   ├── best.onnx         ← 12.7MB, 通用 (任意平台)
 │   └── best.engine       ← 87.5MB, TensorRT / Tesla T4 (可选)
 └── README.md
 ```
+
+### Python vs C++
+
+| | Python | C++17 |
+|---|---|---|
+| 入口 | `detect.py` | `cpp/build/rm_armor_detect` |
+| 依赖 | onnxruntime + numpy + opencv-python | ONNX Runtime C++ + OpenCV C++ |
+| 推理 | 53 ms/帧 | 40 ms/帧 |
+| 适合 | 快速上手 / 调参 | 板载部署 / 低延迟 |
+
+两版**算法一致、结果一致**（同一 ONNX 模型，同一套后处理 / 跟踪 / PnP），
+差别只在语言与依赖链。
 
 ## 🔧 安装
 
@@ -64,6 +84,26 @@ pip install -r requirements.txt
 
 > ⚠️ 若在无桌面的服务器上跑（不需要弹窗），把 `opencv-python` 换成
 > `opencv-python-headless` 即可。
+
+### C++ 版（可选）
+
+```bash
+# 依赖: g++ (C++17) + cmake + OpenCV + ONNX Runtime C++
+#   Ubuntu:  sudo apt install build-essential cmake libopencv-dev
+#            (ONNX Runtime: 下推理版 release 解压, 指定 ONNXRUNTIME_ROOT)
+#   Arch:    sudo pacman -S gcc cmake opencv onnxruntime-cpu
+
+cd cpp
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j4
+
+# 跑 (参数与 Python 版一致)
+./build/rm_armor_detect --source 0 --model ../models/best.onnx
+./build/rm_armor_detect --source photo.jpg --model ../models/best.onnx --pnp
+./build/rm_armor_detect --source clip.mp4 --model ../models/best.onnx --save out.mp4
+```
+
+> 无桌面环境加 `-DRM_ARMOR_HIGHGUI=OFF`（不弹窗，纯检测/存盘）。
 
 ## 🚀 快速开始
 

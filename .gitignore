@@ -5,6 +5,9 @@ out_det.jpg
 !models/*.onnx
 !models/*.engine
 
+# C++ 构建产物
+cpp/build/
+
 # venv
 venv/
 .venv/
