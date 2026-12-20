@@ -67,3 +67,53 @@ if(RM_ARMOR_HIGHGUI AND TARGET opencv_highgui)
   target_link_libraries(rm_armor_detect PRIVATE opencv_highgui)
   target_compile_definitions(rm_armor_detect PRIVATE RM_ARMOR_HIGHGUI)
 endif()
+
+# ---------------------------------------------------------------------
+# Python 扩展模块: _armor_native (pybind11)
+#   Python 层 (detect.py) import 这个模块, 调 C++ 核心
+# ---------------------------------------------------------------------
+option(RM_ARMOR_PYTHON "Build the Python extension (.so)" ON)
+if(RM_ARMOR_PYTHON)
+  find_package(Python3 COMPONENTS Interpreter Development QUIET)
+  find_package(pybind11 QUIET)
+
+  if(NOT pybind11_FOUND)
+    # 没有系统 pybind11 时用 Python 包里的
+    execute_process(
+      COMMAND ${Python3_EXECUTABLE} -c "import pybind11; print(pybind11.get_cmake_dir())"
+      OUTPUT_VARIABLE PYBIND11_CMAKE_DIR OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET)
+    if(PYBIND11_CMAKE_DIR)
+      list(APPEND CMAKE_PREFIX_PATH ${PYBIND11_CMAKE_DIR})
+      find_package(pybind11 QUIET)
+    endif()
+  endif()
+
+  if(Python3_FOUND AND pybind11_FOUND)
+    pybind11_add_module(_armor_native
+      src/bindings.cpp
+      src/yolo_onnx.cpp
+      src/tracker.cpp
+      src/pnp_pose.cpp
+      src/armor_detector.cpp
+    )
+    target_include_directories(_armor_native PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${ONNXRUNTIME_INCLUDE_DIR}
+    )
+    target_link_libraries(_armor_native PRIVATE
+      opencv_core
+      opencv_imgproc
+      opencv_imgcodecs
+      ${OCV_CALIB}
+      ${ONNXRUNTIME_LIB}
+      protobuf
+    )
+    # 输出到项目根 (Python 直接 import)
+    set_target_properties(_armor_native PROPERTIES
+      LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..)
+    message(STATUS "Python 扩展: _armor_native (pybind11) 已启用")
+  else()
+    message(STATUS "跳过 Python 扩展 (没找到 Python3 dev 或 pybind11)")
+  endif()
+endif()

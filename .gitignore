@@ -7,6 +7,7 @@ out_det.jpg
 
 # C++ 构建产物
 cpp/build/
+*.so
 
 # PyInstaller 打包产物
 build/

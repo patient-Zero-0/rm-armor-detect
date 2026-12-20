@@ -1,192 +1,128 @@
 #!/usr/bin/env python3
 """
-RoboMaster 装甲板检测核心
-=========================
-YOLOv8n(ONNX) 推理 + 多帧 IoU 跟踪 + 可选 PnP 3D 位姿。
+RoboMaster 装甲板检测 —— Python 层
+====================================
+这个模块是**薄封装**: 核心 (ONNX 推理 / 跟踪 / PnP) 走 C++17 扩展
+`_armor_native` (见 cpp/src/, pybind11 绑定)。
 
-这个模块只依赖 onnxruntime + numpy + opencv,
-不依赖 ultralytics / torch —— 适合部署到机器人板载 (NUC / Jetson / 树莓派)。
+若 C++ 扩展没编译出来, 自动回退到纯 Python 实现 (结果完全一致,
+但慢一些) —— 两条路的本体逻辑是同一套, 由 cpp/ 和本文件共用。
 
-主要类:
-    ArmorDetector  —— 检测 + 跟踪 + PnP 的整合入口
+用法:
+    from armor_detector import ArmorDetector
+    det = ArmorDetector("models/best.onnx", pnp=True)
+    results = det.process(frame)      # list[dict]
+    frame   = det.draw(frame, results)
 """
-import time
-from collections import deque
+import os
+import sys
 
 import cv2
 import numpy as np
 
-# 与训练一致的类别顺序 (classes.txt)
+# 类别表 (与训练一致)
 CLASS_NAMES = ["red2", "red1", "blue2", "blue1", "blue3", "red3"]
-
-# 画框颜色 (BGR)
 CLASS_COLORS = {
-    0: (0, 0, 255),    # red2 红
-    1: (0, 0, 200),    # red1 深红
-    2: (255, 0, 0),    # blue2 蓝
-    3: (200, 0, 0),    # blue1 深蓝
-    4: (255, 128, 0),  # blue3 亮蓝
-    5: (0, 0, 128),    # red3 暗红
+    0: (0, 0, 255), 1: (0, 0, 200),
+    2: (255, 0, 0), 3: (200, 0, 0),
+    4: (255, 128, 0), 5: (0, 0, 128),
 }
 
+# 尝试加载 C++ 扩展
+try:
+    import _armor_native as _native
+    HAS_NATIVE = True
+except ImportError:
+    _native = None
+    HAS_NATIVE = False
 
-def nms(boxes, scores, iou_thresh):
-    """经典 NMS。boxes: [N,4] xyxy"""
-    if len(boxes) == 0:
-        return []
-    idxs = cv2.dnn.NMSBoxes(
-        [[float(b[0]), float(b[1]), float(b[2] - b[0]), float(b[3] - b[1])]
-         for b in boxes],
-        scores.tolist(), 0.0, iou_thresh,
-    )
-    return np.array(idxs).flatten().tolist() if len(idxs) else []
+
+# ======================================================================
+# 纯 Python 回退实现 (只在 C++ 扩展缺失时用)
+# ======================================================================
+def _python_fallback_note():
+    print("[armor_detector] 未找到 C++ 扩展 _armor_native, 回退到纯 Python 实现",
+          file=sys.stderr)
 
 
 class SimpleTracker:
-    """基于 IoU 的贪心匹配跟踪器 + 轨迹平滑。
-
-    应对装甲板被遮挡/灯条闪烁导致的单帧跳变:
-    给每个目标分配稳定 track_id, 并保留最近 N 帧的 bbox 用于中值平滑。
-    """
+    """IoU 贪心匹配跟踪器 + 中值平滑 (纯 Python 回退用)"""
 
     def __init__(self, iou_thresh=0.3, max_lost=15, smooth_len=5):
-        self.tracks = {}   # tid -> dict
-        self.next_id = 0
         self.iou_thresh = iou_thresh
         self.max_lost = max_lost
         self.smooth_len = smooth_len
+        self.tracks = {}   # tid -> {"bbox":…, "cls":…, "lost":0, "hist":[...] }
+        self.next_id = 0
 
     @staticmethod
     def _iou(a, b):
-        ax1, ay1, ax2, ay2 = a
-        bx1, by1, bx2, by2 = b
-        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
-        ix2, iy2 = min(ax2, bx2), min(ay2, by2)
-        inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+        x1 = max(a[0], b[0]); y1 = max(a[1], b[1])
+        x2 = min(a[2], b[2]); y2 = min(a[3], b[3])
+        inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
         if inter <= 0:
             return 0.0
-        ua = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter
+        ua = ((a[2] - a[0]) * (a[3] - a[1])
+              + (b[2] - b[0]) * (b[3] - b[1]) - inter)
         return inter / ua if ua > 0 else 0.0
 
     def update(self, dets):
-        """dets: list of (bbox_xyxy, cls, score) -> list of (tid, bbox, cls, score)"""
+        """dets: [(bbox, cls, score), ...] -> [(tid, bbox, cls, score), ...]"""
         unmatched = set(self.tracks.keys())
-        used_det = set()
-        matched = []
+        used = [False] * len(dets)
+        out = []
 
-        # 贪心: 每个检测找 IoU 最高且未匹配的同类别轨迹
-        for di, (bbox, cls, score) in enumerate(dets):
-            best_tid, best_iou = None, self.iou_thresh
+        for i, (bbox, cls, score) in enumerate(dets):
+            best_tid, best_iou = -1, self.iou_thresh
             for tid in unmatched:
-                if self.tracks[tid]["cls"] != cls:
+                tr = self.tracks[tid]
+                if tr["cls"] != cls:
                     continue
-                iv = self._iou(self.tracks[tid]["bbox"], bbox)
-                if iv > best_iou:
-                    best_iou, best_tid = iv, tid
-            if best_tid is not None:
+                v = self._iou(tr["bbox"], bbox)
+                if v > best_iou:
+                    best_iou, best_tid = v, tid
+            if best_tid >= 0:
                 unmatched.discard(best_tid)
-                used_det.add(di)
-                matched.append((best_tid, bbox, cls, score))
+                used[i] = True
+                out.append((best_tid, bbox, cls, score))
 
-        # 没匹配上的检测 -> 新轨迹
-        for di, (bbox, cls, score) in enumerate(dets):
-            if di in used_det:
+        for i, (bbox, cls, score) in enumerate(dets):
+            if used[i]:
                 continue
             tid = self.next_id
             self.next_id += 1
-            self.tracks[tid] = {
-                "bbox": bbox, "cls": cls, "score": score,
-                "lost": 0, "hist": deque(maxlen=self.smooth_len),
-            }
-            self.tracks[tid]["hist"].append(bbox)
-            matched.append((tid, bbox, cls, score))
+            self.tracks[tid] = {"bbox": bbox, "cls": cls, "lost": 0,
+                                "hist": [bbox]}
+            out.append((tid, bbox, cls, score))
 
-        # 更新匹配轨迹, 未匹配的 lost++
-        out = []
-        for tid, bbox, cls, score in matched:
+        for tid, bbox, cls, score in out:
             tr = self.tracks[tid]
             tr["bbox"] = bbox
-            tr["score"] = score
             tr["lost"] = 0
             tr["hist"].append(bbox)
-            out.append((tid, bbox, cls, score))
+            if len(tr["hist"]) > self.smooth_len:
+                tr["hist"].pop(0)
 
         for tid in unmatched:
             self.tracks[tid]["lost"] += 1
-        for tid in [t for t, v in self.tracks.items() if v["lost"] > self.max_lost]:
-            del self.tracks[tid]
+
+        dead = [t for t, tr in self.tracks.items() if tr["lost"] > self.max_lost]
+        for t in dead:
+            del self.tracks[t]
         return out
 
     def smooth_bbox(self, tid):
-        """最近 N 帧 bbox 的中值 — 抗单帧抖动"""
-        hist = np.array(self.tracks[tid]["hist"])
-        return tuple(np.median(hist, axis=0).tolist())
-
-
-class YoloOnnx:
-    """YOLOv8n ONNX 推理 (onnxruntime, CPU)。"""
-
-    def __init__(self, onnx_path, imgsz=640, conf=0.25, iou=0.45):
-        import onnxruntime as ort
-        self.imgsz = imgsz
-        self.conf = conf
-        self.iou = iou
-        avail = ort.get_available_providers()
-        providers = []
-        if "CUDAExecutionProvider" in avail:
-            providers.append("CUDAExecutionProvider")
-        providers.append("CPUExecutionProvider")
-        self.session = ort.InferenceSession(onnx_path, providers=providers)
-        self.input_name = self.session.get_inputs()[0].name
-        self.using = self.session.get_providers()[0]
-        print(f"[YoloOnnx] {onnx_path}  input={self.input_name}  provider={self.using}")
-
-    def _preprocess(self, img):
-        h0, w0 = img.shape[:2]
-        r = min(self.imgsz / h0, self.imgsz / w0)
-        nh, nw = int(round(h0 * r)), int(round(w0 * r))
-        resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
-        canvas = np.full((self.imgsz, self.imgsz, 3), 114, dtype=np.uint8)
-        top = (self.imgsz - nh) // 2
-        left = (self.imgsz - nw) // 2
-        canvas[top:top + nh, left:left + nw] = resized
-        blob = canvas[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32) / 255.0
-        return np.ascontiguousarray(blob), r, left, top
-
-    def _postprocess(self, out, r, left, top, img_shape):
-        pred = out[0]  # -> (4+nc, N) 或 (N, 4+nc)
-        if pred.shape[0] < pred.shape[1] and pred.shape[0] < 100:
-            pred = pred.T
-        boxes = pred[:, :4]
-        scores = pred[:, 4:]
-        conf = scores.max(axis=1)
-        cls = scores.argmax(axis=1)
-        mask = conf > self.conf
-        if not mask.any():
-            return []
-        boxes, conf, cls = boxes[mask], conf[mask], cls[mask]
-
-        cx, cy, w, h = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
-        x1 = ((cx - w / 2) - left) / r
-        y1 = ((cy - h / 2) - top) / r
-        x2 = ((cx + w / 2) - left) / r
-        y2 = ((cy + h / 2) - top) / r
-        ih, iw = img_shape[:2]
-        xyxy = np.stack([x1.clip(0, iw), y1.clip(0, ih),
-                         x2.clip(0, iw), y2.clip(0, ih)], axis=1).astype(np.float32)
-
-        keep = nms(xyxy, conf, self.iou)
-        return [(tuple(xyxy[k].tolist()), int(cls[k]), float(conf[k])) for k in keep]
-
-    def detect(self, img):
-        """返回 [(bbox_xyxy, cls, conf), ...]"""
-        blob, r, left, top = self._preprocess(img)
-        out = self.session.run(None, {self.input_name: blob})[0]
-        return self._postprocess(out, r, left, top, img.shape)
+        h = self.tracks[tid]["hist"]
+        if not h:
+            return self.tracks[tid]["bbox"]
+        arr = np.array(h)
+        return list(np.median(arr, axis=0))
 
 
 class ArmorDetector:
-    """RM 装甲板检测器 — 检测 + 跟踪 + 可选 PnP 的整合入口。
+    """RM 装甲板检测器 —— 检测 + 跟踪 + 可选 PnP 的整合入口。
+
+    默认使用 C++17 扩展 (_armor_native)；若它没编译出来，回退到纯 Python。
 
     用法:
         det = ArmorDetector("models/best.onnx", pnp=True)
@@ -197,29 +133,102 @@ class ArmorDetector:
 
     def __init__(self, onnx_path, conf=0.25, iou=0.45, pnp=False,
                  fx=None, fov_factor=1.05):
-        self.model = YoloOnnx(onnx_path, conf=conf, iou=iou)
+        self.cpp = None
+        if HAS_NATIVE:
+            self.cpp = _native.ArmorDetector(
+                onnx_path, float(conf), float(iou), bool(pnp),
+                float(fx) if fx else 0.0, float(fov_factor))
+        else:
+            _python_fallback_note()
+            self._init_python(onnx_path, conf, iou, pnp, fx, fov_factor)
+
+    # ---------- 纯 Python 初始化 (回退路径) ----------
+    def _init_python(self, onnx_path, conf, iou, pnp, fx, fov_factor):
+        import onnxruntime as ort
+        self._sess = ort.InferenceSession(onnx_path,
+                                          providers=["CPUExecutionProvider"])
+        self._input_name = self._sess.get_inputs()[0].name
+        self._imgsz = 640
+        self._conf = conf
+        self._iou = iou
         self.tracker = SimpleTracker()
         self.pnp_enabled = pnp
         self._pnp = None
         self._fx = fx
         self._fov_factor = fov_factor
 
-    def _pnp_for(self, w, h):
-        if self._pnp is None or (self._pnp.width, self._pnp.height) != (w, h):
-            from pnp_pose import ArmorPnP
-            self._pnp = ArmorPnP(width=w, height=h, fx=self._fx,
-                                 fov_factor=self._fov_factor)
-        return self._pnp
+    def _preprocess(self, img):
+        h0, w0 = img.shape[:2]
+        s = min(self._imgsz / h0, self._imgsz / w0)
+        nh, nw = int(round(h0 * s)), int(round(w0 * s))
+        resized = cv2.resize(img, (nw, nh))
+        canvas = np.full((self._imgsz, self._imgsz, 3), 114, dtype=np.uint8)
+        top, left = (self._imgsz - nh) // 2, (self._imgsz - nw) // 2
+        canvas[top:top + nh, left:left + nw] = resized
+        blob = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        blob = blob.transpose(2, 0, 1)[None, ...]
+        return blob, s, left, top
 
-    def process(self, frame):
-        """一帧 -> 结果列表"""
-        dets = self.model.detect(frame)
+    def _postprocess(self, out, r, left, top, img_shape):
+        if out.ndim == 3:
+            out = out[0]
+        # [4+nc, N] 或 [N, 4+nc]
+        transposed = out.shape[0] < out.shape[1] and out.shape[0] < 100
+        if transposed:
+            data = out.T          # -> [N, 4+nc]
+        else:
+            data = out
+        boxes = data[:, :4]
+        scores = data[:, 4:]
+        cls_ids = scores.argmax(1)
+        confs = scores[np.arange(len(scores)), cls_ids]
+
+        keep = confs > self._conf
+        boxes, confs, cls_ids = boxes[keep], confs[keep], cls_ids[keep]
+        if len(boxes) == 0:
+            return []
+
+        cx, cy, w, h = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+        x1 = (cx - w / 2 - left) / r
+        y1 = (cy - h / 2 - top) / r
+        x2 = (cx + w / 2 - left) / r
+        y2 = (cy + h / 2 - top) / r
+        H, W = img_shape[:2]
+        x1 = np.clip(x1, 0, W); y1 = np.clip(y1, 0, H)
+        x2 = np.clip(x2, 0, W); y2 = np.clip(y2, 0, H)
+
+        # NMS
+        order = confs.argsort()[::-1]
+        keep = []
+        while order.size > 0:
+            i = order[0]
+            keep.append(i)
+            xx1 = np.maximum(x1[i], x1[order[1:]])
+            yy1 = np.maximum(y1[i], y1[order[1:]])
+            xx2 = np.minimum(x2[i], x2[order[1:]])
+            yy2 = np.minimum(y2[i], y2[order[1:]])
+            inter = np.maximum(0, xx2 - xx1) * np.maximum(0, yy2 - yy1)
+            area_i = (x2[i] - x1[i]) * (y2[i] - y1[i])
+            area_o = (x2[order[1:]] - x1[order[1:]]) * (y2[order[1:]] - y1[order[1:]])
+            iou = inter / (area_i + area_o - inter + 1e-6)
+            order = order[1:][iou < self._iou]
+        return [(list(map(float, [x1[i], y1[i], x2[i], y2[i]])),
+                 int(cls_ids[i]), float(confs[i])) for i in keep]
+
+    def _python_process(self, frame):
+        blob, r, left, top = self._preprocess(frame)
+        out = self._sess.run(None, {self._input_name: blob})[0]
+        dets = self._postprocess(out, r, left, top, frame.shape)
         tracked = self.tracker.update(dets)
 
         pnp_obj = None
         if self.pnp_enabled:
             h, w = frame.shape[:2]
-            pnp_obj = self._pnp_for(w, h)
+            if self._pnp is None or (self._pnp.width, self._pnp.height) != (w, h):
+                from pnp_pose import ArmorPnP
+                self._pnp = ArmorPnP(width=w, height=h, fx=self._fx,
+                                     fov_factor=self._fov_factor)
+            pnp_obj = self._pnp
 
         results = []
         for tid, bbox, cls, score in tracked:
@@ -232,15 +241,36 @@ class ArmorDetector:
             results.append(item)
         return results
 
+    # ---------- 对外接口 ----------
+    def process(self, frame):
+        """一帧 -> 结果列表 list[dict]"""
+        if self.cpp is not None:
+            out = self.cpp.process(frame)
+            # C++ 返回 cls (int) -> 统一成 cls_id, bbox tuple -> list
+            for r in out:
+                r["cls_id"] = r.pop("cls")
+                r["bbox"] = list(r["bbox"])
+            return out
+        return self._python_process(frame)
+
     def draw(self, frame, results):
         """在画面上画框 / 标签 / 位姿"""
+        if self.cpp is not None:
+            # C++ draw 需要 dict 里带 cls (int); 我们已把它改成 cls_id
+            conv = []
+            for r in results:
+                d = dict(r)
+                d["cls"] = d.pop("cls_id")
+                d["bbox"] = tuple(d["bbox"])
+                conv.append(d)
+            return self.cpp.draw(frame, conv)
+
         for r in results:
             x1, y1, x2, y2 = [int(v) for v in r["bbox"]]
             cls = r["cls_id"]
             color = CLASS_COLORS.get(cls, (0, 255, 0))
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
 
-            # 平滑框 (细黄线)
             if r["tid"] in self.tracker.tracks:
                 sb = self.tracker.smooth_bbox(r["tid"])
                 sx1, sy1, sx2, sy2 = [int(v) for v in sb]

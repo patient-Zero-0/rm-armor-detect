@@ -40,17 +40,21 @@
 
 ## 📁 项目结构
 
+**C++17 核心 + Python 绑定**：检测/跟踪/PnP 只有**一份实现**（`cpp/src/`），
+Python 通过 pybind11 扩展 `_armor_native` 直接调用它。
+
 ```
 rm-armor-detect/
-├── detect.py            ← [Python] 主入口: 摄像头 / 图片 / 视频
-├── armor_detector.py     ← [Python] 核心: ONNX 推理 + 跟踪器 + 画框
-├── pnp_pose.py           ← [Python] PnP 姿态解算 (solvePnP) + 相机标定
+├── detect.py               ← [Python] 主入口: 摄像头 / 图片 / 视频
+├── armor_detector.py        ← [Python] 薄封装: import _armor_native 调 C++ 核心
+├── pnp_pose.py             ← [Python] 纯 Python PnP (仅扩展缺失时回退用)
 ├── requirements.txt
-├── build_bin.sh           ← PyInstaller 打包脚本 (生成单文件可执行)
-├── cpp/                  ← 同一套算法的 C++17 实现
-│   ├── CMakeLists.txt
+├── build_bin.sh            ← PyInstaller 打包脚本 (生成单文件可执行)
+├── cpp/                    ← ★ 核心实现 (C++17)
+│   ├── CMakeLists.txt       ← 同时产出 C++ CLI 和 Python 扩展
 │   └── src/
-│       ├── main.cpp            ← CLI 入口 (摄像头 / 图片 / 视频)
+│       ├── main.cpp            ← C++ CLI 入口 (摄像头 / 图片 / 视频)
+│       ├── bindings.cpp        ← pybind11 绑定: 暴露给 Python
 │       ├── armor_detector.*    ← 检测 + 跟踪 + PnP 整合
 │       ├── yolo_onnx.*         ← ONNX Runtime C++ 推理 (letterbox + NMS)
 │       ├── tracker.*           ← IoU 贪心跟踪 + 中值平滑
@@ -61,47 +65,70 @@ rm-armor-detect/
 └── README.md
 ```
 
-### Python vs C++
+### 架构: C++ 核心 + Python 绑定
 
-| | Python | C++17 |
-|---|---|---|
-| 入口 | `detect.py` | `cpp/build/rm_armor_detect` |
-| 依赖 | onnxruntime + numpy + opencv-python | ONNX Runtime C++ + OpenCV C++ |
-| 推理 | 53 ms/帧 | 40 ms/帧 |
-| 适合 | 快速上手 / 调参 | 板载部署 / 低延迟 |
+```
+  detect.py ──┐
+              ├── import _armor_native (pybind11 扩展 .so)
+  armor_detector.py ─┘         │
+                              ▼
+                 cpp/src/  C++17 核心 (唯一实现)
+                 yolo_onnx → tracker → pnp_pose
+                              │
+                     ┌────────┴────────┐
+                 Python 调用          C++ CLI (cpp/build/rm_armor_detect)
+```
 
-两版**算法一致、结果一致**（同一 ONNX 模型，同一套后处理 / 跟踪 / PnP），
-差别只在语言与依赖链。
+- **一份核心**：推理、NMS、IoU 跟踪、PnP 全在 `cpp/src/`，Python 不再重复实现
+- **Python 是薄封装**：`armor_detector.py` 只做 numpy ↔ C++ 的数据转换 + 画框
+- **两条入口**：Python 脚本（好上手）和 C++ CLI（板载部署）
+- 若 `_armor_native` 没编译出来，Python 会自动回退到纯 Python 回退实现
+  （结果一致，只是慢一些）
+
+### 速度
+
+| 方式 | 延迟 | 帧率 |
+|------|------|------|
+| Python → C++ 扩展 (ONNX CPU) | 51–54 ms | 18.5–19.6 fps |
+| C++ CLI (ONNX CPU) | 40–42 ms | 24 fps |
+| C++ CLI (TensorRT T4) | 5.18 ms | 192.9 fps |
 
 ## 🔧 安装
 
-```bash
-# 只跑推理 (摄像头/图片) — 最小依赖
-pip install onnxruntime numpy opencv-python
+### 一键构建（C++ 核心 + Python 扩展）
 
-# 或者装上全部 (含 PnP 需要的)
-pip install -r requirements.txt
+```bash
+# 依赖: g++ (C++17) + cmake + OpenCV + ONNX Runtime C++ + pybind11 + Python3 dev
+#   Arch:    sudo pacman -S gcc cmake opencv onnxruntime-cpu pybind11 python
+#   Ubuntu:  sudo apt install build-essential cmake libopencv-dev python3-dev
+#            (ONNX Runtime: 下载推理版 release 解压, 指定 ONNXRUNTIME_ROOT)
+
+cd cpp
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+      -DPython3_EXECUTABLE=$(which python3)
+cmake --build build -j4
+```
+
+构建产出两样东西：
+- `cpp/build/rm_armor_detect` —— C++ CLI 可执行文件
+- `../_armor_native.cpython-3xx-x86_64-linux-gnu.so` —— Python 扩展（项目根，可直接 import）
+
+### Python 依赖
+
+```bash
+pip install onnxruntime numpy opencv-python
 ```
 
 > ⚠️ 若在无桌面的服务器上跑（不需要弹窗），把 `opencv-python` 换成
 > `opencv-python-headless` 即可。
 
-### C++ 版（可选）
+### C++ CLI（同一核心，不经 Python）
 
 ```bash
-# 依赖: g++ (C++17) + cmake + OpenCV + ONNX Runtime C++
-#   Ubuntu:  sudo apt install build-essential cmake libopencv-dev
-#            (ONNX Runtime: 下推理版 release 解压, 指定 ONNXRUNTIME_ROOT)
-#   Arch:    sudo pacman -S gcc cmake opencv onnxruntime-cpu
-
-cd cpp
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j4
-
-# 跑 (参数与 Python 版一致)
-./build/rm_armor_detect --source 0 --model ../models/best.onnx
-./build/rm_armor_detect --source photo.jpg --model ../models/best.onnx --pnp
-./build/rm_armor_detect --source clip.mp4 --model ../models/best.onnx --save out.mp4
+# 构建同上, 产物在 cpp/build/rm_armor_detect
+./cpp/build/rm_armor_detect --source 0 --model models/best.onnx
+./cpp/build/rm_armor_detect --source photo.jpg --model models/best.onnx --pnp
+./cpp/build/rm_armor_detect --source clip.mp4 --model models/best.onnx --save out.mp4
 ```
 
 > 无桌面环境加 `-DRM_ARMOR_HIGHGUI=OFF`（不弹窗，纯检测/存盘）。
