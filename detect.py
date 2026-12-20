@@ -46,8 +46,15 @@ def _destroy_windows():
         pass
 
 
+def _res_dir():
+    """资源根目录: 打包后指向 PyInstaller 解压目录, 源码运行时指向脚本目录"""
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 def main():
-    here = os.path.dirname(os.path.abspath(__file__))
+    here = _res_dir()
     ap = argparse.ArgumentParser(
         description="RoboMaster 装甲板识别 (摄像头 / 图片 / 视频)")
     ap.add_argument("--source", default="0",

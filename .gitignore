@@ -8,6 +8,11 @@ out_det.jpg
 # C++ 构建产物
 cpp/build/
 
+# PyInstaller 打包产物
+build/
+dist/
+*.spec
+
 # venv
 venv/
 .venv/

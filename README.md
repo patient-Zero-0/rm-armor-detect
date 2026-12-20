@@ -46,6 +46,7 @@ rm-armor-detect/
 ├── armor_detector.py     ← [Python] 核心: ONNX 推理 + 跟踪器 + 画框
 ├── pnp_pose.py           ← [Python] PnP 姿态解算 (solvePnP) + 相机标定
 ├── requirements.txt
+├── build_bin.sh           ← PyInstaller 打包脚本 (生成单文件可执行)
 ├── cpp/                  ← 同一套算法的 C++17 实现
 │   ├── CMakeLists.txt
 │   └── src/
@@ -104,6 +105,22 @@ cmake --build build -j4
 ```
 
 > 无桌面环境加 `-DRM_ARMOR_HIGHGUI=OFF`（不弹窗，纯检测/存盘）。
+
+### 打包成单文件程序（可选）
+
+不想让别人装 Python？打成**一个可执行文件**，自带模型和所有依赖，拷过去就能跑：
+
+```bash
+./build_bin.sh
+# 或: PYTHON=~/kaggle-venv/bin/python ./build_bin.sh
+
+# 产物: dist/rm_armor_detect  (~130MB, 单文件)
+./dist/rm_armor_detect --source 0
+./dist/rm_armor_detect --source photo.jpg --pnp --no-show
+```
+
+> 用 PyInstaller 打包，模型 `models/best.onnx` 已内嵌，运行时解压到临时目录。
+> 目标机器只需**同架构 Linux**（x86_64），不需要装 Python / OpenCV / ONNX Runtime。
 
 ## 🚀 快速开始
 
