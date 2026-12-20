@@ -1,0 +1,7 @@
+onnxruntime>=1.16
+numpy>=1.24
+opencv-python>=4.8
+
+# 可选: 用 TensorRT engine 时 (models/best.engine)
+# tensorrt>=10
+# torch  # 若需自定义 stream / 自行导出 engine

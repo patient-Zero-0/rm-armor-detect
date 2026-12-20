@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+out_det.jpg
+*.mp4
+!models/*.onnx
+!models/*.engine
+
+# venv
+venv/
+.venv/
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
