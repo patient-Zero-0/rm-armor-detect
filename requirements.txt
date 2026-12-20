@@ -1,6 +1,11 @@
+# Python 运行时依赖 (detect.py / armor_detector.py)
 onnxruntime>=1.16
 numpy>=1.24
 opencv-python>=4.8
+
+# 可选: 编译 C++ 扩展 (_armor_native) 时需要
+#   pybind11>=2.10      # pip install pybind11 (或 apt install pybind11-dev)
+#   另需系统装的 python3-dev (Python.h)
 
 # 可选: 用 TensorRT engine 时 (models/best.engine)
 # tensorrt>=10

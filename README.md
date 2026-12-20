@@ -17,6 +17,9 @@
 - 📐 **PnP 3D 位姿**　距离(米) + yaw/pitch/roll，用 RM 官方装甲尺寸
 - ⚡ **轻量部署**　只依赖 onnxruntime + opencv，无 torch/ultralytics
 - 🚀 **TensorRT 加速**　可选，T4 上 192.9 fps
+- 🧱 **C++17 核心 + Python 绑定**　一份实现两个入口（pybind11 扩展 / C++ CLI）
+- 🖥 **跨设备友好**　Arch / Ubuntu / Fedora / macOS 安装命令都写在下文
+
 
 ## 📊 模型性能
 
@@ -93,63 +96,224 @@ rm-armor-detect/
 | C++ CLI (ONNX CPU) | 40–42 ms | 24 fps |
 | C++ CLI (TensorRT T4) | 5.18 ms | 192.9 fps |
 
-## 🔧 安装
+## 🔧 环境配置
 
-### 一键构建（C++ 核心 + Python 扩展）
+> 本机验证过的版本（Arch Linux，2026-12）：g++ 16.2 / CMake 4.5 / OpenCV 5.1 /
+> ONNX Runtime 1.32 / Python 3.12 / pybind11 3.1。其他版本也能用，见下表。
+
+### 依赖一览
+
+| 依赖 | 最低 | 说明 |
+|------|------|------|
+| **Python 3.9+** | 3.9 | 跑 `detect.py` / 扩展绑定 |
+| **g++ / clang++** | 支持 C++17 | 编译 C++ 核心 |
+| **CMake** | 3.16 | 构建 |
+| **OpenCV (C++)** | 4.5 | 4.x 或 5.x 都行（见下方差异说明）|
+| **ONNX Runtime (C++)** | 1.16 | 头文件 + `.so` 都要 |
+| **pybind11** | 2.10 | 只为 Python 扩展（C++ CLI 不需要）|
+| **Python3-dev** | — | `Python.h`，编扩展要用 |
+| **onnxruntime** (pip) | 1.16 | Python 侧推理 |
+| **numpy** (pip) | 1.24 | |
+| **opencv-python** (pip) | 4.8 | 无桌面环境用 `opencv-python-headless` |
+
+### 1. Python 依赖
 
 ```bash
-# 依赖: g++ (C++17) + cmake + OpenCV + ONNX Runtime C++ + pybind11 + Python3 dev
-#   Arch:    sudo pacman -S gcc cmake opencv onnxruntime-cpu pybind11 python
-#   Ubuntu:  sudo apt install build-essential cmake libopencv-dev python3-dev
-#            (ONNX Runtime: 下载推理版 release 解压, 指定 ONNXRUNTIME_ROOT)
+python3 -m venv .venv && source .venv/bin/activate   # 建议用虚拟环境
+pip install -r requirements.txt
+```
 
+`requirements.txt` 内容：`onnxruntime>=1.16` / `numpy>=1.24` / `opencv-python>=4.8`
+
+> ⚠️ 无桌面的服务器/机器人上，把 `opencv-python` 换成 `opencv-python-headless`
+> （没有 GUI 支持，但检测/存盘照常）。装了 headless 就不用在代码里判断了。
+
+### 2. 系统依赖（C++ 核心）
+
+**Arch Linux / EndeavourOS**
+
+```bash
+sudo pacman -S --needed gcc cmake opencv onnxruntime-cpu pybind11 python
+```
+
+**Ubuntu / Debian**（官方源没有 ONNX Runtime 的 C++ 包，要手动下）
+
+```bash
+sudo apt install -y build-essential cmake libopencv-dev python3-dev python3-venv
+
+# ONNX Runtime C++ (手动下 release 解压)
+mkdir -p ~/onnxruntime && cd ~/onnxruntime
+# 去 https://github.com/microsoft/onnxruntime/releases 找对应的版本
+# 例 (x86_64 CPU, v1.20.1):
+curl -LO https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-x64-1.20.1.tgz
+tar xzf onnxruntime-linux-x64-1.20.1.tgz --strip-components=1
+# 现在 ~/onnxruntime/{include,lib} 就绪
+
+# pybind11 (pip 装也行, 或者 apt)
+sudo apt install -y pybind11-dev
+#   或: pip install pybind11
+```
+
+**Fedora / RHEL**
+
+```bash
+sudo dnf install -y gcc-c++ cmake opencv-devel python3-devel pybind11-devel
+# ONNX Runtime: 同上, 手动下 release
+```
+
+**macOS**（CPU 版可跑，摄像头用 `--source 0`）
+
+```bash
+brew install cmake opencv python@3.12
+pip install onnxruntime numpy opencv-python pybind11
+# ONNX Runtime C++: 下 onnxruntime-osx-x86_64 / arm64 release
+```
+
+### 3. 构建（C++ 核心 + Python 扩展）
+
+```bash
 cd cpp
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-      -DPython3_EXECUTABLE=$(which python3)
+      -DPython3_EXECUTABLE=$(which python3) \
+      -DONNXRUNTIME_ROOT=/usr          # Ubuntu 手动装的话改成 ~/onnxruntime
 cmake --build build -j4
 ```
 
-构建产出两样东西：
-- `cpp/build/rm_armor_detect` —— C++ CLI 可执行文件
-- `../_armor_native.cpython-3xx-x86_64-linux-gnu.so` —— Python 扩展（项目根，可直接 import）
+`ONNXRUNTIME_ROOT` 不传默认找 `/usr`（Arch 的 onnxruntime-cpu 装在那里）。
 
-### Python 依赖
+构建会产出两样东西（一次构建，两种入口）：
 
-```bash
-pip install onnxruntime numpy opencv-python
-```
+| 产物 | 位置 | 用途 |
+|------|------|------|
+| `rm_armor_detect` | `cpp/build/rm_armor_detect` | C++ CLI 可执行文件 |
+| `_armor_native.cpython-3xx-*.so` | 项目根（`cpp/..`） | Python 扩展，`import _armor_native` |
 
-> ⚠️ 若在无桌面的服务器上跑（不需要弹窗），把 `opencv-python` 换成
-> `opencv-python-headless` 即可。
-
-### C++ CLI（同一核心，不经 Python）
+**可选开关**
 
 ```bash
-# 构建同上, 产物在 cpp/build/rm_armor_detect
-./cpp/build/rm_armor_detect --source 0 --model models/best.onnx
-./cpp/build/rm_armor_detect --source photo.jpg --model models/best.onnx --pnp
-./cpp/build/rm_armor_detect --source clip.mp4 --model models/best.onnx --save out.mp4
+cmake -S . -B build -DRM_ARMOR_HIGHGUI=OFF      # 无桌面环境: 不弹窗
+cmake -S . -B build -DRM_ARMOR_PYTHON=OFF       # 只要 C++ CLI, 不要 Python 扩展
 ```
 
-> 无桌面环境加 `-DRM_ARMOR_HIGHGUI=OFF`（不弹窗，纯检测/存盘）。
-
-### 打包成单文件程序（可选）
-
-不想让别人装 Python？打成**一个可执行文件**，自带模型和所有依赖，拷过去就能跑：
+### 4. Linux 上跑一次要装哪些（最短路径）
 
 ```bash
-./build_bin.sh
-# 或: PYTHON=~/kaggle-venv/bin/python ./build_bin.sh
-
-# 产物: dist/rm_armor_detect  (~130MB, 单文件)
-./dist/rm_armor_detect --source 0
-./dist/rm_armor_detect --source photo.jpg --pnp --no-show
+# Arch
+sudo pacman -S gcc cmake opencv onnxruntime-cpu pybind11 python
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cd cpp && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DPython3_EXECUTABLE=$(which python3) && cmake --build build -j4
+cd .. && python detect.py --source photo.jpg --pnp
 ```
 
-> 用 PyInstaller 打包，模型 `models/best.onnx` 已内嵌，运行时解压到临时目录。
-> 目标机器只需**同架构 Linux**（x86_64），不需要装 Python / OpenCV / ONNX Runtime。
+## 🩺 常见问题
+
+### OpenCV 5 的 `calib3d` 改了名
+
+OpenCV 5 把 calib3d 模块改名成 `opencv_calib`（4.x 叫 `opencv_calib3d`）。
+`cpp/CMakeLists.txt` 里已经自动探测两者，**不用改**。如果你在别的项目里遇到：
+
+```
+undefined reference to `cv::solvePnP(...)`
+```
+
+就把链接改成 `opencv_calib`（5.x）或 `opencv_calib3d`（4.x）。
+
+### `Mat_<double>(3,3) << ...` 编译不过
+
+OpenCV 5 删了 `Mat_` 的逗号初始化算子。本项目的 `pnp_pose.cpp` 已改成
+`cv::Mat::eye` + 逐元素赋值，不受影响。自己写的代码里遇到同样问题，
+照这个写法改。
+
+### 找不到 onnxruntime
+
+```
+fatal error: onnxruntime_cxx_api.h: No such file or directory
+```
+
+装 `onnxruntime-cpu`（Arch）或把 ONNXRUNTIME_ROOT 指到解压目录：
+
+```bash
+cmake -S . -B build -DONNXRUNTIME_ROOT=/path/to/onnxruntime
+```
+
+### 找不到 Python 扩展（`import _armor_native` 失败）
+
+说明 `_armor_native*.so` 没编出来（或者 Python 版本不对）。
+本项目**有回退**：`armor_detector.py` 自动跑纯 Python 实现，结果一致只是慢些。
+要拿到 C++ 的加速，检查三件事：
+
+1. 构建时加了 `-DPython3_EXECUTABLE=$(which python3)`（要指向**你实际使用的**那个 python）
+2. `pip install pybind11` 或 `sudo apt install pybind11-dev`
+3. 装了 `python3-dev`（`Python.h` 的头文件）
+
+### 运行时报 `libjxl.so.0.12` / `libx265.so.224` 之类的错
+
+系统**部分升级**了（pacman 数据库 sync 过但包没升级）。不是本项目的问题：
+
+```bash
+sudo pacman -Syu     # 把系统的库和依赖版本对齐
+```
+
+### 摄像头打不开
+
+`--source 0` 不行就试 `1`、`2`；Linux 上看有哪些设备：
+
+```bash
+ls /dev/video*
+v4l2-ctl --list-devices   # 需要 v4l-utils
+```
 
 ## 🚀 快速开始
+
+### 从零到跑起来（4 步）
+
+**Linux（Arch）**
+
+```bash
+git clone https://github.com/patient-Zero-0/rm-armor-detect.git
+cd rm-armor-detect
+
+# 1) Python 环境
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+
+# 2) 系统依赖
+sudo pacman -S --needed gcc cmake opencv onnxruntime-cpu pybind11 python
+
+# 3) 构建 C++ 核心 + Python 扩展
+cd cpp && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+           -DPython3_EXECUTABLE=$(which python3) && cmake --build build -j4 && cd ..
+
+# 4) 跑
+python detect.py --source 0            # 摄像头
+python detect.py --source test.jpg --pnp --no-show   # 图片 + 3D 位姿
+```
+
+**Ubuntu**
+
+```bash
+git clone https://github.com/patient-Zero-0/rm-armor-detect.git
+cd rm-armor-detect
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+
+sudo apt install -y build-essential cmake libopencv-dev python3-dev pybind11-dev
+# ONNX Runtime C++（手动下，见上面「系统依赖」一节）
+mkdir -p ~/onnxruntime && cd ~/onnxruntime
+curl -LO https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-x64-1.20.1.tgz
+tar xzf onnxruntime-linux-x64-1.20.1.tgz --strip-components=1 && cd -
+
+cd cpp && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+           -DPython3_EXECUTABLE=$(which python3) \
+           -DONNXRUNTIME_ROOT=~/onnxruntime && cmake --build build -j4 && cd ..
+
+python detect.py --source test.jpg --pnp --no-show
+```
+
+> **只想最快试跑（不编 C++）**：跳过第 3 步，直接 `python detect.py --source test.jpg`
+> —— 没有 `_armor_native` 扩展时会自动回退到纯 Python 实现，结果一样，慢一点。
 
 ### 摄像头（笔记本内置）
 
@@ -311,6 +475,34 @@ print(fx, fy, cx, cy)
 3. 用 TensorRT 时 **不要** 用 pycuda 的 stream 传给 TRT（CUDA context 不同会报 error 400），
    用 `torch.cuda.current_stream().cuda_stream` + `ctx.set_tensor_address(name, tensor.data_ptr())`。
 
+## 🧩 C++ CLI（同一核心，不经 Python）
+
+```bash
+# 构建见上, 产物在 cpp/build/rm_armor_detect
+./cpp/build/rm_armor_detect --source 0 --model models/best.onnx
+./cpp/build/rm_armor_detect --source photo.jpg --model models/best.onnx --pnp
+./cpp/build/rm_armor_detect --source clip.mp4 --model models/best.onnx --save out.mp4
+```
+
+> 无桌面环境加 `-DRM_ARMOR_HIGHGUI=OFF`（不弹窗，纯检测/存盘）。
+
+## 📦 打包成单文件程序（可选）
+
+不想让别人装 Python？打成**一个可执行文件**，自带模型和所有依赖，拷过去就能跑：
+
+```bash
+./build_bin.sh
+# 或: PYTHON=/path/to/venv/bin/python ./build_bin.sh
+
+# 产物: dist/rm_armor_detect  (~186MB, 单文件)
+./dist/rm_armor_detect --source 0
+./dist/rm_armor_detect --source photo.jpg --pnp --no-show
+```
+
+> 用 PyInstaller 打包，模型 `models/best.onnx` 和 C++ 扩展 `_armor_native*.so`
+> 都已内嵌，运行时解压到临时目录。
+> **目标机器只需同架构 Linux（x86_64），不用装 Python / OpenCV / ONNX Runtime。**
+
 ## 🧪 本地快速验证
 
 ```bash
@@ -318,7 +510,7 @@ print(fx, fy, cx, cy)
 python detect.py --source test.jpg --pnp --no-show
 ```
 
-## 📦 依赖
+## 📦 依赖速查
 
 ```
 onnxruntime>=1.16
@@ -329,7 +521,11 @@ opencv-python>=4.8
 # torch       (TRT 推理时用 cuda stream, 或导 engine)
 ```
 
-**Python 3.8+ / 已测试 Linux x86_64 (CPU) + TensorRT 11.5 (T4 GPU)。**
+C++ 侧：g++ (C++17) + CMake ≥ 3.16 + OpenCV ≥ 4.5 + ONNX Runtime C++ ≥ 1.16
+（Python 扩展另需 pybind11 + python3-dev）。各系统安装命令见上面「环境配置」一节。
+
+**已验证：Linux x86_64 (Arch) / Python 3.12 / OpenCV 5.1 / ONNX Runtime 1.32；
+TensorRT 11.5 (Tesla T4)。**
 
 ## 数据与训练说明
 
